@@ -114,17 +114,20 @@ Per image, at 100 MHz:
 | GELU, residuals, pooling | | 384 | |
 | **Total** | | **13,184** | |
 
-**131.8 µs per image, about 7,600 images/second.**
+**Measured in simulation: 14,199 cycles per image** — 142 µs and about 7,040
+images/second at 100 MHz. That is 7.7% above the 13,184 the model predicts; the
+difference is control overhead the model does not account for (stage dispatch,
+the softmax transpose, and the LayerNorm turnaround between its two passes).
 
 The MNIST design computes ~173,000 MACs at roughly one per cycle at 20 MHz —
-about 8.6 ms, or ~116 images/second. So this is roughly **65× the throughput on
-a 4.4× larger workload**, which is about 290× per multiply-accumulate. The gain
+about 8.6 ms, or ~116 images/second. So this is roughly **60× the throughput on
+a 4.4× larger workload**, which is about 270× per multiply-accumulate. The gain
 is 64 parallel MACs, a 5× clock increase, and near-full array utilisation.
 
-> The 100 MHz figure is a design target, not a timing-closure result: Vivado is
-> not available in this environment (see *Status* below). The cycle counts are
-> derived from the architecture and confirmed in simulation for the stages that
-> are built.
+> The cycle count is measured: the design counts its own cycles and the
+> whole-image testbench reports them. The 100 MHz is still a design target
+> rather than a timing-closure result, because Vivado is not available in this
+> environment (see *Status*).
 
 ## Accuracy
 
@@ -184,6 +187,7 @@ Verified in GHDL simulation, bit-exact against the Python golden model:
 | `layernorm.vhd` | 32,768 values across 32 cases (zero variance, both int8 extremes, outliers, mostly-negative rows, variances either side of a power of two); all seven reachable shift values exercised |
 | `elem_op.vhd` | 5,120 values across all four modes: positional add, residual add, GELU (sweeping all 256 table entries), and global average pooling |
 | `uart_rx/tx.vhd` | Loopback, all ten test bytes bit-identical |
+| **`vit_core.vhd`** | **20 whole CIFAR-10 test images, every predicted class identical to the golden model** — and every intermediate tensor too: the patch projection, Q/K/V, the scores, the probabilities, the context, both residuals and LayerNorms, the FFN, the pooled vector and the logits all match word for word |
 
 Each testbench was checked for teeth — removing the weight file or perturbing a
 single expected value makes them fail rather than pass vacuously.
@@ -193,36 +197,16 @@ QAT training, int8 export, golden-model evaluation, and ROM image generation.
 
 **Not yet built:**
 
-- `vit_core.vhd` — the controller that chains the eight matmul stages together
-  with the elementwise, softmax and LayerNorm passes between them. Every unit it
-  would sequence is verified; the sequencing itself is not written.
+  The awkward part of the integration, for the record, was the operand layout.
+  The array computes `out[m][n] = Σₖ a[m][k]·w[k][n]` with the `w` operand taken
+  from **one** word sliced to the tile's four channels. `Q·Kᵀ` satisfies that —
+  the reduction index picks the word, the tile picks the byte — but `P·V` is the
+  other way round, so one tile's channels would span four words. V is therefore
+  written token-major by the transposed writeback described above. The score
+  matrix needed the same treatment for softmax, and there it falls out for free:
+  with N = PE_ROWS the token-major stride is 1, so each word *is* one softmax
+  row.
 
-  Working through the integration surfaced one real constraint that is not
-  obvious from the block diagram, and that whoever writes this next needs to
-  know. The array computes `out[m][n] = Σₖ a[m][k]·w[k][n]`, where the `a`
-  operand is one feature-major word and the `w` operand must come from **one**
-  word sliced down to the tile's four channels. The two attention products
-  behave differently under that rule:
-
-  | product | shape (M,K,N) | `w` operand | fits? |
-  |---|---|---|---|
-  | `Q·Kᵀ` | 16, 64, 16 | `K[j][d]` — `j` varies with the tile, `d = k` picks the word | yes, one word sliced |
-  | `P·V` | 16, 16, 64 | `V[j][d]` — `d` varies with the tile, `j = k` picks the *byte* | **no** — spans four words |
-
-  So `V` has to be token-major while the QKV projection that produces it writes
-  feature-major. The cheap fix is not a separate transpose pass: `gemm_seq`
-  already buffers a tile before writeback, so buffering four tiles (a 16×16
-  byte array, 256 bytes) and writing them token-major transposes `V` for free,
-  with no extra cycles. The same buffer serves the softmax, which normalises
-  along the axis the score matrix is *not* stored along.
-
-  **This is now built.** `gemm_seq` has a token-major writeback mode: it stages
-  `TILES_PER_WORD` tiles in a 256-byte buffer and writes them one word per
-  token. The transpose costs 12 cycles on a 1,047-cycle matmul — about 1% —
-  because the writes it defers are the same writes the feature-major path would
-  have made, just regrouped. The mode is off by default, so every existing
-  instantiation is untouched, and `tb_gemm_seq` now runs the same matmul twice
-  and checks both layouts against the golden model.
 - The Basys 3 top level, and Vivado synthesis. **No resource or timing numbers
   here come from synthesis** — Vivado is not installed in this environment. The
   design intent is roughly 65 of 90 DSPs (64 for the array, one for the
@@ -284,9 +268,9 @@ python3 export_weights.py               # ROM images + stage_map.vhd
 
 In rough order of value:
 
-1. **Finish the top level** (`vit_core.vhd`, `elem_op.vhd`, the Basys 3 wrapper)
-   and check a whole image end to end against `golden_model.predict(trace=True)`,
-   which already returns every intermediate tensor for exactly this purpose.
+1. **The Basys 3 wrapper** — clocking, UART framing, and the display — plus a
+   host-side script to patchify and quantise before sending, since `vit_core`
+   takes int8 words rather than raw pixels.
 2. **Run Vivado** and replace the estimates above with real utilisation and
    timing numbers.
 3. **Accuracy.** 37.57% is a floor, not a ceiling — the model is small and the

@@ -30,6 +30,9 @@ RTL_SRC := \
 	$(RTL_DIR)/layernorm.vhd \
 	$(RTL_DIR)/elem_op.vhd \
 	$(RTL_DIR)/stage_map.vhd \
+	$(RTL_DIR)/bias_rom.vhd \
+	$(RTL_DIR)/pos_rom.vhd \
+	$(RTL_DIR)/vit_core.vhd \
 	$(RTL_DIR)/uart_rx.vhd \
 	$(RTL_DIR)/uart_tx.vhd \
 	$(RTL_DIR)/seg7_display.vhd
@@ -38,7 +41,7 @@ TB_SRC := $(wildcard $(TB_DIR)/tb_*.vhd)
 TB_TOPS := $(basename $(notdir $(TB_SRC)))
 
 # Simulations stop at this virtual time if a testbench never terminates itself.
-STOP_TIME ?= 20ms
+STOP_TIME ?= 250ms
 
 .PHONY: all analyse run clean wave list vectors $(TB_TOPS)
 
@@ -97,7 +100,8 @@ list:
 # from the Python golden model rather than checked in, so the reference can
 # never go stale relative to the code that defines it.
 VECTORS := vectors/gemm_meta.txt vectors/softmax_vectors.txt \
-	vectors/layernorm_vectors.txt vectors/elem_vectors.txt
+	vectors/layernorm_vectors.txt vectors/elem_vectors.txt \
+	vectors/core_input.txt
 
 vectors: $(VECTORS)
 
@@ -106,6 +110,7 @@ $(VECTORS):
 	cd ../sw && python3 gen_softmax_vectors.py
 	cd ../sw && python3 gen_layernorm_vectors.py
 	cd ../sw && python3 gen_elem_vectors.py
+	cd ../sw && python3 gen_core_vectors.py --images 20
 
 clean:
 	rm -rf $(WORKDIR) work_*
