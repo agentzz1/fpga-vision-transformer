@@ -44,6 +44,7 @@ architecture sim of tb_gemm_seq is
     -- Where the test places the operands and expects the results.
     constant ACT_IN_BASE : natural := 0;
     constant ACT_OUT_BASE : natural := 256;
+    constant ACT_TOK_BASE : natural := 320;   -- token-major run lands here
 
     signal clk  : std_logic := '0';
     signal rstn : std_logic := '0';
@@ -61,6 +62,8 @@ architecture sim of tb_gemm_seq is
                      to_unsigned(ACT_OUT_BASE, clog2(ACT_DEPTH));
     signal shift_s : unsigned(4 downto 0) := (others => '0');
     signal act_w   : std_logic := '0';
+    signal o_tok    : std_logic := '0';
+    signal o_stride : unsigned(clog2(ACT_DEPTH) - 1 downto 0) := (others => '0');
     signal busy    : std_logic;
     signal gdone   : std_logic;
 
@@ -196,6 +199,8 @@ begin
             i_o_base  => o_base,
             i_shift   => shift_s,
             i_act_w   => act_w,
+            i_o_tok    => o_tok,
+            i_o_stride => o_stride,
             o_busy    => busy,
             o_done    => gdone,
             o_tile    => cur_tile,
@@ -232,6 +237,9 @@ begin
         variable k_v, tiles_v, shift_v : integer;
         variable n_words : integer;
         variable cycles  : natural := 0;
+        variable words_per_token : integer;
+        variable tok_checks : natural := 0;
+        variable tok_errors : natural := 0;
 
         procedure open_vec (file fh : text; name : string) is
         begin
@@ -254,6 +262,7 @@ begin
         readline(f, l); read(l, k_v);
         readline(f, l); read(l, tiles_v);
         readline(f, l); read(l, shift_v);
+        readline(f, l); read(l, words_per_token);
         file_close(f);
         report "job: K=" & integer'image(k_v) &
                " tiles=" & integer'image(tiles_v) &
@@ -343,9 +352,68 @@ begin
         assert checks = n_words * PE_ROWS
             report "TB FAIL: wrong number of comparisons" severity failure;
 
+        report "feature-major pass: " & integer'image(checks) &
+                " outputs bit-exact, " & integer'image(cycles) & " cycles";
+
+        -- ── Second pass: identical matmul, transposed writeback ─────────────
+        -- Same operands, same expected values, but deposited token-major. This
+        -- is the layout the P.V attention product needs its weight operand in.
+        o_tok    <= '1';
+        o_stride <= to_unsigned(words_per_token, o_stride'length);
+        o_base   <= to_unsigned(ACT_TOK_BASE, o_base'length);
+        wait until rising_edge(clk);
+
+        start <= '1';
+        wait until rising_edge(clk);
+        start <= '0';
+
+        cycles := 0;
+        while gdone = '0' loop
+            wait until rising_edge(clk);
+            cycles := cycles + 1;
+            assert cycles < 200000
+                report "TB FAIL: transposed matmul never completed" severity failure;
+        end loop;
+        wait until rising_edge(clk);
+
+        open_vec(f, "gemm_expect_tok.txt");
+        for w in 0 to n_words - 1 loop
+            chk_addr <= to_unsigned(ACT_TOK_BASE + w, chk_addr'length);
+            chk_re   <= '1';
+            wait until rising_edge(clk);
+            wait for 1 ns;
+
+            readline(f, l);
+            for m in 0 to PE_ROWS - 1 loop
+                read(l, v);
+                tok_checks := tok_checks + 1;
+                if to_integer(rb_data(m)) /= v then
+                    if tok_errors < 20 then
+                        report "TOK MISMATCH word " & integer'image(w) &
+                               " lane " & integer'image(m) &
+                               ": expected " & integer'image(v) &
+                               " got " & integer'image(to_integer(rb_data(m)))
+                            severity error;
+                    end if;
+                    tok_errors := tok_errors + 1;
+                end if;
+            end loop;
+        end loop;
+        chk_re <= '0';
+        file_close(f);
+
+        assert tok_errors = 0
+            report "TB FAIL: " & integer'image(tok_errors) &
+                   " token-major values differ from the golden model"
+            severity failure;
+        assert tok_checks = n_words * PE_ROWS
+            report "TB FAIL: wrong number of token-major comparisons"
+            severity failure;
+
         report "GEMM_SEQ PASS: " & integer'image(checks) &
-               " outputs bit-exact vs golden model, " &
-               integer'image(cycles) & " cycles";
+               " feature-major + " & integer'image(tok_checks) &
+               " token-major outputs bit-exact vs golden model, " &
+               integer'image(cycles) & " cycles transposed";
         done <= true;
         wait;
     end process p_main;

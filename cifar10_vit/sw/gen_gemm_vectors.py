@@ -78,12 +78,26 @@ def emit(out_dir: Path, k: int, n: int, shift: int, seed: int,
     (out_dir / "gemm_expect.txt").write_text(
         "".join(word_line(expected[:, nn]) + "\n" for nn in range(n)))
 
+    # The same result in TOKEN-major layout, which is what the transposed
+    # writeback mode produces: word (t*stride + g) holds features
+    # [g*PE_ROWS, (g+1)*PE_ROWS) of token t. The P.V attention product needs
+    # its weight operand this way round, because there the tile selects the
+    # word and the reduction index selects the byte.
+    stride = n // m          # words per token
+    if n % m:
+        raise ValueError(f"N={n} must be a multiple of PE_ROWS={m} for token-major")
+    tok_lines = []
+    for t in range(m):
+        for g in range(stride):
+            tok_lines.append(word_line(expected[t, g * m:(g + 1) * m]))
+    (out_dir / "gemm_expect_tok.txt").write_text("\n".join(tok_lines) + "\n")
+
     (out_dir / "gemm_meta.txt").write_text(
-        f"{k}\n{n // cols}\n{shift}\n")
+        f"{k}\n{n // cols}\n{shift}\n{n // m}\n")
 
     print(f"K={k} N={n} tiles={n // cols} shift={shift} bias={use_bias}")
     print(f"  activations {k} words, rom {len(rom_bytes)} bytes, "
-          f"expected {n} words")
+          f"expected {n} words (feature-major and token-major)")
     print(f"  expected range [{expected.min()}, {expected.max()}], "
           f"saturated {int((np.abs(expected) == 127).sum())}/{expected.size}")
     print(f"  wrote to {out_dir}")

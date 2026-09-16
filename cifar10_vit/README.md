@@ -179,7 +179,7 @@ Verified in GHDL simulation, bit-exact against the Python golden model:
 | Module | What is proven |
 |---|---|
 | `pe_array.vhd` | 448 accumulators across 7 tiles: widest K (192, the overflow worst case), narrowest K (16), bias preload, mid-tile stall, back-to-back bank swap |
-| `gemm_seq.vhd` + memories | A complete matmul: 1,024 outputs bit-exact vs `matmul_q`, in 1,047 cycles against an ideal of 1,024 |
+| `gemm_seq.vhd` + memories | A complete matmul, checked in both output layouts: 1,024 feature-major + 1,024 token-major outputs bit-exact vs `matmul_q`, in 1,047 and 1,059 cycles against an ideal of 1,024 |
 | `softmax.vhd` | 7,712 values across 482 adversarial vectors (constant rows, single spikes, rows straddling the magnitude clamp, a sweep covering all 256 magnitudes) |
 | `layernorm.vhd` | 32,768 values across 32 cases (zero variance, both int8 extremes, outliers, mostly-negative rows, variances either side of a power of two); all seven reachable shift values exercised |
 | `elem_op.vhd` | 5,120 values across all four modes: positional add, residual add, GELU (sweeping all 256 table entries), and global average pooling |
@@ -216,8 +216,13 @@ QAT training, int8 export, golden-model evaluation, and ROM image generation.
   with no extra cycles. The same buffer serves the softmax, which normalises
   along the axis the score matrix is *not* stored along.
 
-  This does mean touching a currently-verified module, which is why it was left
-  rather than rushed.
+  **This is now built.** `gemm_seq` has a token-major writeback mode: it stages
+  `TILES_PER_WORD` tiles in a 256-byte buffer and writes them one word per
+  token. The transpose costs 12 cycles on a 1,047-cycle matmul — about 1% —
+  because the writes it defers are the same writes the feature-major path would
+  have made, just regrouped. The mode is off by default, so every existing
+  instantiation is untouched, and `tb_gemm_seq` now runs the same matmul twice
+  and checks both layouts against the golden model.
 - The Basys 3 top level, and Vivado synthesis. **No resource or timing numbers
   here come from synthesis** — Vivado is not installed in this environment. The
   design intent is roughly 65 of 90 DSPs (64 for the array, one for the
